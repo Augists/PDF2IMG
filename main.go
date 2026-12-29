@@ -15,11 +15,12 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"io/ioutil"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -77,150 +78,91 @@ func upload(w http.ResponseWriter, r *http.Request) {
 	t.Execute(w, token)
 }
 
-/*
- * Handle convert page
- */
+// A private working directory keeps concurrent conversions of the same file separate.
 func convert(w http.ResponseWriter, r *http.Request) {
-	if DEBUG_PRINT {
-		debugFuncPrint("Convert", r)
-		fmt.Println("\tGettings file")
-	}
-	fileName, err := getFile(r)
+	file, _, err := r.FormFile("uploadfile")
 	if err != nil {
-		fmt.Println(err)
+		http.Error(w, "Missing PDF upload", http.StatusBadRequest)
 		return
 	}
-	filePath := "./upload/" + fileName
-	if DEBUG_PRINT {
-		fmt.Println("\tFile path:", filePath)
-		// fmt.Fprintf(w, "%v", handler.Header)
-		fmt.Println("\tConverting")
-	}
-	if _, err = os.Stat(filePath); err != nil {
-		fmt.Println(err)
+	defer file.Close()
+
+	if err := os.MkdirAll("upload", 0700); err != nil {
+		http.Error(w, "Cannot prepare upload directory", http.StatusInternalServerError)
 		return
 	}
-	defer os.Remove(filePath)
-
-	/*
-	 * how to convert pdf to images
-	 */
-	outPath := "./upload/" + strings.TrimSuffix(fileName, ".pdf") + string(os.PathSeparator)
-	os.Mkdir(outPath, 0777)
-
-	doneConvert := make(chan bool)
-	go func() {
-		// option := []string{"jpeg", "png"}
-		option := "jpeg"
-		cmd := exec.Command("pdftoppm", "-"+option, filePath, outPath+strings.TrimSuffix(fileName, ".pdf"))
-		if DEBUG_PRINT {
-			fmt.Println("--------------------------------------------------------")
-			fmt.Println("outPath: ", outPath)
-			fmt.Println("fileName: ", fileName)
-			fmt.Println("filePath: ", filePath)
-			fmt.Println("resultPath: ", outPath+strings.TrimSuffix(fileName, ".pdf"))
-			fmt.Println(cmd.Args)
-			fmt.Println("--------------------------------------------------------")
-		}
-		if err := cmd.Run(); err != nil {
-			fmt.Println(err)
-		}
-		doneConvert <- true
-	}()
-	<-doneConvert
-	if DEBUG_PRINT {
-		fmt.Println("Convert done")
+	dir, err := os.MkdirTemp("upload", "images-")
+	if err != nil {
+		http.Error(w, "Cannot prepare conversion", http.StatusInternalServerError)
+		return
 	}
-	defer os.RemoveAll(outPath)
+	defer os.RemoveAll(dir)
 
-	doneArchive := make(chan bool)
-	archivePath := "./upload/" + strings.TrimSuffix(fileName, ".pdf") + ".tar.gz"
-	go func() {
-		// archive the images
-		cmd := exec.Command("tar", "-czf", archivePath, outPath)
-		if DEBUG_PRINT {
-			fmt.Println("--------------------------------------------------------")
-			fmt.Println("outPath: ", outPath)
-			fmt.Println("archivePath: ", archivePath)
-			fmt.Println(cmd.Args)
-			fmt.Println("--------------------------------------------------------")
-		}
-		if err := cmd.Run(); err != nil {
-			fmt.Println(err)
-		}
-		doneArchive <- true
-	}()
-	<-doneArchive
-	if DEBUG_PRINT {
-		fmt.Println("Archive done")
+	pages := filepath.Join(dir, "pages")
+	if err := os.Mkdir(pages, 0700); err != nil {
+		http.Error(w, "Cannot prepare output directory", http.StatusInternalServerError)
+		return
 	}
-	// defer os.Remove(archivePath)
 
-	// redirect to download page
-	// http.Redirect(w, r, "/download", http.StatusFound)
+	// Read the PDF from stdin so its original name never determines a server path.
+	render := exec.CommandContext(r.Context(), "pdftoppm", "-jpeg", "-", filepath.Join(pages, "page"))
+	render.Stdin = file
+	if err := render.Run(); err != nil {
+		log.Printf("PDF conversion failed: %v", err)
+		http.Error(w, "PDF conversion failed", http.StatusInternalServerError)
+		return
+	}
+
+	archive := filepath.Join(dir, "images.tar.gz")
+	pack := exec.CommandContext(r.Context(), "tar", "-czf", archive, "-C", pages, ".")
+	if err := pack.Run(); err != nil {
+		log.Printf("Archive creation failed: %v", err)
+		http.Error(w, "Cannot create archive", http.StatusInternalServerError)
+		return
+	}
 
 	t, err := template.ParseFiles("./tmpl/convert.html")
 	if err != nil {
-		panic(err)
+		http.Error(w, "Cannot render download page", http.StatusInternalServerError)
+		return
 	}
-	// t.Execute(w, nil)
-	t.Execute(w, strings.TrimSuffix(fileName, ".pdf")+".tar.gz")
-	// t.Execute(os.Stdout, "/download?fn="+strings.TrimSuffix(fileName, ".pdf")+".tar.gz")
+	name := filepath.Base(dir) + ".tar.gz"
+	path := filepath.Join("upload", name)
+	if err := os.Rename(archive, path); err != nil {
+		http.Error(w, "Cannot publish archive", http.StatusInternalServerError)
+		return
+	}
+	if err := t.Execute(w, name); err != nil {
+		os.Remove(path)
+		log.Printf("Download page failed: %v", err)
+	}
 }
 
-/*
- * Get file from request
- *    return: file name string, error
- */
-func getFile(r *http.Request) (string, error) {
-	if DEBUG_PRINT {
-		debugFuncPrint("getFile", r)
+func download(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "Use GET to download", http.StatusMethodNotAllowed)
+		return
 	}
-	r.ParseMultipartForm(32 << 20)
-	file, handler, err := r.FormFile("uploadfile")
-	if err != nil {
-		return "", err
+	name := r.FormValue("fn")
+	if filepath.Base(name) != name || !strings.HasSuffix(name, ".tar.gz") {
+		http.Error(w, "Invalid archive name", http.StatusBadRequest)
+		return
 	}
-	defer file.Close()
-	filePath := "./upload/" + handler.Filename
-	f, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE, 0666)
+	path := filepath.Join("upload", name)
+	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		http.NotFound(w, r)
+		return
 	}
 	defer f.Close()
-	io.Copy(f, file)
-	return handler.Filename, nil
-}
-
-/*
- * Handle download page
- */
-func download(w http.ResponseWriter, r *http.Request) {
-	if DEBUG_PRINT {
-		debugFuncPrint("Download", r)
-	}
-
-	r.ParseForm()
-	fileName := r.Form["fn"][0]
-	if fileName == "" {
-		w.Write([]byte("No file name"))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	w.Header().Set("Content-Type", "application/gzip")
+	if _, err := io.Copy(w, f); err != nil {
+		log.Printf("Download failed: %v", err)
 		return
 	}
-	archivePath := "./upload/" + fileName
-	if _, err := os.Stat(archivePath); err != nil {
-		w.Write([]byte("No such file"))
-		return
-	}
-	defer os.Remove(archivePath)
-
-	fileData, err := ioutil.ReadFile(archivePath)
-	if err != nil {
-		log.Println("Read File Err:", err.Error())
-	} else {
-		log.Println("Send File:", archivePath)
-		w.Header().Set("Content-Disposition", "attachment; filename="+fileName)
-		w.Write(fileData)
-	}
+	os.Remove(path)
 }
 
 /*
